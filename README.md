@@ -84,6 +84,7 @@ Just edit the `config.ini` You can use the following settings
 - `TLS_CERTIFICATE` -> Path to the certificate (chain). Can be relative to the /python directory or absolute
 - `TLS_PRIVATE_KEY` -> Path to the private key of the certificate. Can be relative to the /python directory or absolute
 - `WEBHOOK_URL` -> Global webhook URL. If set, will send a POST request to this URL with the JSON data of the email as body for all emails (unless overridden by per-email webhook)
+- `WEBHOOK_ALLOW_INTERNAL` -> Per-email webhooks configured in the web UI are only sent to public addresses and don't follow redirects, so they can't be used to reach services in your network. Set to `true` to allow internal destinations (eg. another container or a host in your LAN). Only do this if everyone who can reach the web UI is trusted. Default `false`
 - `ADMIN_ENABLED` -> Enables the admin menu. Default `false`
 - `ADMIN_PASSWORD` -> If set, needs this password to access the admin menu
 - `NOTICE` -> Optional text shown on top of every page, eg. to tell your users that emails are deleted after 30 days. Use `\n` for line breaks
@@ -111,6 +112,7 @@ In Docker you can use the following environment variables:
 | TLS_CERTIFICATE     | Path to the certificate (chain). Can be relative to the /python directory or absolute | `/certs/cert.pem` or `cert.pem` if it's inside the python directory |
 | TLS_PRIVATE_KEY     | Path to the private key of the certificate. Can be relative to the /python directory or absolute  | `/certs/privkey.pem` or `key.pem` if it's inside the python directory |
 | WEBHOOK_URL         | If set, will send a POST request to this URL with the JSON data of the email as body. Can be used to integrate OpenTrashmail in your own projects | `https://example.com/webhook` |
+| WEBHOOK_ALLOW_INTERNAL | If `true`, per-email webhooks configured in the web UI may point to internal addresses (localhost, private networks, other containers). Only enable if everyone who can reach the web UI is trusted. Default `false` | `false` / `true` |
 | ADMIN_ENABLED     | Enables the admin menu. Default `false` | `false` / `true` |
 | ADMIN_PASSWORD      | If set, needs this password to access the admin menu | `123456` |
 

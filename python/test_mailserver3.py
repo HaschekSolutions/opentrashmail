@@ -1,10 +1,13 @@
 """End-to-end tests for the SMTP server. Run from the python directory: python3 -m unittest test_mailserver3"""
+import asyncio
+import http.server
 import json
 import os
 import shutil
 import smtplib
 import socket
 import tempfile
+import threading
 import time
 import unittest
 
@@ -36,6 +39,7 @@ class MailserverTest(unittest.TestCase):
         ms.DELETE_OLDER_THAN_DAYS = 0
         ms.URL = 'http://localhost:8080'
         ms.WEBHOOK_URL = ''
+        ms.WEBHOOK_ALLOW_INTERNAL = False
         ms.SMTP_HOSTNAME = 'mx.example.com'
         self.port = free_port()
         self.controller = ms.start_controller(ms.CustomHandler(), self.port)
@@ -264,6 +268,92 @@ class MailserverTest(unittest.TestCase):
         ms.cleanup()
         self.assertEqual(os.listdir(maildir), ['webhook.json'])
         self.assertFalse(os.path.exists(os.path.join(ms.DATA_DIR, 'b@example.com')))
+
+    # --- per-email webhooks must not reach internal services (SSRF) ---
+
+    def webhook_receiver(self, redirect_to=None):
+        """Starts a local HTTP server, returns its port and the list of paths that were requested"""
+        hits = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                hits.append(self.path)
+                self.rfile.read(int(self.headers.get('Content-Length', 0)))
+                if redirect_to:
+                    self.send_response(307)
+                    self.send_header('Location', redirect_to)
+                else:
+                    self.send_response(200)
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+            do_GET = do_POST
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server.server_address[1], hits
+
+    def fire_webhook(self, url):
+        config = {'enabled': True, 'webhook_url': url, 'payload_template': '{"subject":"{{subject}}"}',
+                  'retry_config': {'max_attempts': 1}}
+        data = {'rcpts': ['a@example.com'], 'parsed': {'subject': 'hi'}}
+        asyncio.run(ms.CustomHandler().send_configured_webhook('a@example.com', data, config))
+
+    def test_is_public_ip(self):
+        for ip in ['127.0.0.1', '10.1.2.3', '172.16.0.1', '192.168.1.1', '169.254.169.254', '100.64.0.1', '0.0.0.0',
+                   '224.0.0.1', '::1', '::', 'fc00::1', 'fe80::1', '::ffff:127.0.0.1', '::ffff:10.0.0.1',
+                   '::127.0.0.1', '64:ff9b::7f00:1', '2002:7f00:1::', '2002:a00:1::', 'not an ip', '']:
+            self.assertFalse(ms.is_public_ip(ip), ip)
+        for ip in ['1.1.1.1', '93.184.216.34', '2606:4700:4700::1111', '::ffff:1.1.1.1', '2002:101:101::']:
+            self.assertTrue(ms.is_public_ip(ip), ip)
+
+    def test_webhook_url_check(self):
+        for url in ['http://127.0.0.1/', 'http://[::1]/', 'http://[::ffff:127.0.0.1]:9000/', 'http://[fc00::1]/',
+                    'http://[::]/', 'http://169.254.169.254/latest/meta-data/', 'http://user@10.0.0.1/',
+                    'file:///etc/passwd', 'gopher://example.com/', 'ftp://example.com/', '/just/a/path', '', None]:
+            with self.assertRaises(ms.WebhookBlocked, msg=url):
+                ms.check_webhook_url(url)
+        self.assertEqual(ms.check_webhook_url('https://example.com/hook').host, 'example.com')
+        self.assertEqual(ms.check_webhook_url('http://1.1.1.1:8080/hook').host, '1.1.1.1')
+        ms.WEBHOOK_ALLOW_INTERNAL = True
+        self.assertEqual(ms.check_webhook_url('http://127.0.0.1/').host, '127.0.0.1')
+        with self.assertRaises(ms.WebhookBlocked):
+            ms.check_webhook_url('file:///etc/passwd')
+
+    def test_webhook_to_internal_address_is_not_sent(self):
+        port, hits = self.webhook_receiver()
+        # IP literals in all their spellings and hostnames that resolve to the loopback interface
+        for host in ['127.0.0.1', '[::ffff:127.0.0.1]', '2130706433', '127.1', '0x7f.0.0.1', 'localhost', 'localhost.']:
+            self.fire_webhook('http://%s:%d/%s' % (host, port, host))
+        self.assertEqual(hits, [])
+
+    def test_webhook_to_internal_address_can_be_allowed(self):
+        port, hits = self.webhook_receiver()
+        ms.WEBHOOK_ALLOW_INTERNAL = True
+        self.fire_webhook('http://127.0.0.1:%d/hook' % port)
+        self.assertEqual(hits, ['/hook'])
+
+    def test_webhook_does_not_follow_redirects(self):
+        target_port, target_hits = self.webhook_receiver()
+        port, hits = self.webhook_receiver(redirect_to='http://127.0.0.1:%d/internal' % target_port)
+        ms.WEBHOOK_ALLOW_INTERNAL = True  # only to reach the redirecting test server
+        self.fire_webhook('http://127.0.0.1:%d/hook' % port)
+        self.assertEqual(hits, ['/hook'])
+        self.assertEqual(target_hits, [])
+
+    def test_resolver_rejects_hostnames_with_internal_addresses(self):
+        async def resolve(host):
+            resolver = ms.PublicOnlyResolver()
+            try:
+                return await resolver.resolve(host, 80)
+            finally:
+                await resolver.close()
+        with self.assertRaises(ms.WebhookBlocked):
+            asyncio.run(resolve('localhost'))
 
 
 if __name__ == '__main__':

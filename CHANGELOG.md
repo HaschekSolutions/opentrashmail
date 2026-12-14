@@ -1,5 +1,9 @@
 # Changelog
 
+## V1.7.2
+- Fixed per-email webhooks being usable to send requests to internal services (SSRF) [#117](https://github.com/HaschekSolutions/opentrashmail/issues/117), reported by [@ucsurf](https://github.com/ucsurf). The check for internal addresses could be bypassed with IPv6 notations, alternative IPv4 spellings, hostnames that resolve to internal addresses and redirects. The mail server now checks the address it actually connects to and no longer follows redirects, only `http` and `https` URLs are accepted
+- New setting `WEBHOOK_ALLOW_INTERNAL` for setups where per-email webhooks should reach internal services (eg. another container). The global `WEBHOOK_URL` is not affected
+
 ## V1.7.0
 - Fixed a cross site scripting issue in V1.6.0 via crafted links to the web UI
 - Web UI can be hosted in a sub folder, the path is taken from the `URL` setting [#111](https://github.com/HaschekSolutions/opentrashmail/issues/111)

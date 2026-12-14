@@ -349,6 +349,66 @@ function delTree($dir) {
  
    }
 
+/**
+ * True if the IP is globally routable, so not loopback, private, link-local (cloud metadata), CGNAT..
+ */
+function isPublicIP($ip)
+{
+    $bin = @inet_pton($ip);
+    if($bin === false) return false;
+    if(strlen($bin) == 16)
+    {
+        // addresses that only wrap an IPv4 address are judged by that address:
+        // IPv4-mapped (::ffff:a.b.c.d), IPv4-compatible (::a.b.c.d), NAT64 (64:ff9b::a.b.c.d) and 6to4 (2002:AABB:CCDD::)
+        $prefix = substr($bin, 0, 12);
+        if($prefix === str_repeat("\0", 10)."\xff\xff" || $prefix === str_repeat("\0", 12) || $prefix === "\x00\x64\xff\x9b".str_repeat("\0", 8))
+            $ip = inet_ntop(substr($bin, 12));
+        else if(substr($bin, 0, 2) === "\x20\x02")
+            $ip = inet_ntop(substr($bin, 2, 4));
+    }
+    $flags = FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE;
+    if(defined('FILTER_FLAG_GLOBAL_RANGE')) // PHP 8.2+
+        $flags |= FILTER_FLAG_GLOBAL_RANGE;
+    return filter_var($ip, FILTER_VALIDATE_IP, $flags) !== false;
+}
+
+/**
+ * Checks the URL of a per-email webhook. Returns an error message or null if the URL is fine.
+ * These webhooks can be set by any user of the web UI so they must not reach services that are only visible to the server
+ */
+function webhookUrlError($url, $allowInternal = false)
+{
+    $parsed = parse_url($url);
+    $scheme = strtolower($parsed['scheme'] ?? '');
+    // parse_url keeps the brackets of IPv6 addresses
+    $host = strtolower(rtrim(trim($parsed['host'] ?? '', '[]'), '.'));
+
+    if(($scheme != 'http' && $scheme != 'https') || $host === '')
+        return 'Webhook URL must be a http or https URL';
+    if($allowInternal)
+        return null;
+
+    $internal = 'Webhook URL cannot point to internal services';
+    if(filter_var($host, FILTER_VALIDATE_IP))
+        return isPublicIP($host) ? null : $internal;
+
+    if($host == 'localhost' || str_ends_with($host, '.localhost') || $host == 'host.docker.internal')
+        return $internal;
+    // not a valid IP but would still be read as one when connecting: 2130706433, 127.1, 0x7f.0.0.1
+    if(preg_match('/(^|\.)(\d+|0x[0-9a-f]*)$/', $host))
+        return $internal;
+
+    // hostnames that resolve to internal addresses. If it doesn't resolve right now the mail server will decide later
+    $ips = @gethostbynamel($host) ?: [];
+    foreach((@dns_get_record($host, DNS_AAAA) ?: []) as $record)
+        $ips[] = $record['ipv6'];
+    foreach($ips as $ip)
+        if(!isPublicIP($ip))
+            return $internal;
+
+    return null;
+}
+
 function getWebhookConfig($email)
 {
     $webhookFile = getDirForEmail($email).DS.'webhook.json';

@@ -1,5 +1,7 @@
 import aiohttp
+import aiohttp.abc
 import asyncio
+import ipaddress
 import ssl
 import socket
 import threading
@@ -19,6 +21,7 @@ import configparser
 import logging
 import mimetypes
 import pwd
+from yarl import URL as WebhookURL
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +39,7 @@ MAILPORT_TLS = 0
 TLS_CERTIFICATE = ""
 TLS_PRIVATE_KEY = ""
 WEBHOOK_URL = ""
+WEBHOOK_ALLOW_INTERNAL = False
 SMTP_HOSTNAME = ""
 
 # Neutral greeting, e.g. "220 mx.example.com ESMTP". aiosmtpd would otherwise announce itself as "Python SMTP x.y.z"
@@ -65,6 +69,67 @@ def normalize_address(address):
     if len(local) > 64 or not LOCALPART_RE.match(local) or not DOMAIN_RE.match(domain):
         return None
     return address
+
+
+NAT64_PREFIX = ipaddress.ip_network('64:ff9b::/96')
+
+
+class WebhookBlocked(Exception):
+    """A per-email webhook must not be sent to this destination"""
+
+
+def is_public_ip(address):
+    """True if the address is globally routable, so not loopback, private, link-local (cloud metadata), CGNAT.."""
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    if ip.version == 6:
+        # addresses that only wrap an IPv4 address are judged by that address
+        embedded = ip.ipv4_mapped or ip.sixtofour
+        if embedded is None and (ip in NAT64_PREFIX or int(ip) < 2 ** 32):
+            embedded = ipaddress.IPv4Address(int(ip) & 0xffffffff)
+        if embedded is not None:
+            ip = embedded
+    return ip.is_global and not ip.is_multicast
+
+
+def check_webhook_url(webhook_url):
+    """Parses the URL of a per-email webhook. These can be set by any user of the web UI so unless
+    WEBHOOK_ALLOW_INTERNAL is set they must not reach services that are only visible to the server"""
+    try:
+        url = WebhookURL(webhook_url)
+    except (TypeError, ValueError):
+        raise WebhookBlocked("invalid URL")
+    if url.scheme not in ('http', 'https') or not url.host:
+        raise WebhookBlocked("only http and https URLs are allowed")
+    if not WEBHOOK_ALLOW_INTERNAL:
+        try:
+            ipaddress.ip_address(url.host)
+        except ValueError:
+            pass  # a hostname. PublicOnlyResolver checks what it resolves to
+        else:
+            if not is_public_ip(url.host):
+                raise WebhookBlocked("%s is not a public address" % url.host)
+    return url
+
+
+class PublicOnlyResolver(aiohttp.abc.AbstractResolver):
+    """Refuses hostnames that resolve to internal addresses. The connection is made to the addresses
+    checked here, so a DNS record that changes between check and use (DNS rebinding) doesn't help"""
+
+    def __init__(self):
+        self.resolver = aiohttp.DefaultResolver()
+
+    async def resolve(self, host, port=0, family=socket.AF_INET):
+        hosts = await self.resolver.resolve(host, port, family)
+        for entry in hosts:
+            if not is_public_ip(entry['host']):
+                raise WebhookBlocked("%s resolves to %s which is not a public address" % (host, entry['host']))
+        return hosts
+
+    async def close(self):
+        await self.resolver.close()
 
 
 def is_domain_allowed(domain):
@@ -405,6 +470,12 @@ class CustomHandler:
             logger.error("No webhook URL configured for %s" % email)
             return
 
+        try:
+            url = check_webhook_url(webhook_url)
+        except WebhookBlocked as e:
+            logger.warning("Webhook for %s not sent: %s" % (email, str(e)))
+            return
+
         # Prepare payload from template
         template = config.get('payload_template', '{}')
         payload_str = self.replace_template_variables(template, data)
@@ -434,13 +505,21 @@ class CustomHandler:
         # Send with retry logic
         for attempt in range(max_attempts):
             try:
-                async with aiohttp.ClientSession() as session:
-                    async with session.post(webhook_url, json=payload, headers=headers, timeout=aiohttp.ClientTimeout(total=30)) as response:
+                connector = None if WEBHOOK_ALLOW_INTERNAL else aiohttp.TCPConnector(resolver=PublicOnlyResolver())
+                async with aiohttp.ClientSession(connector=connector) as session:
+                    # redirects are not followed, a public URL could send us on to an internal one
+                    async with session.post(url, json=payload, headers=headers, allow_redirects=False, timeout=aiohttp.ClientTimeout(total=30)) as response:
                         if response.status >= 200 and response.status < 300:
                             logger.info("Webhook sent successfully to %s for %s (attempt %d)" % (webhook_url, email, attempt + 1))
                             return
+                        elif response.status >= 300 and response.status < 400:
+                            logger.warning("Webhook for %s answered with a redirect (status %d), redirects are not followed" % (email, response.status))
+                            return
                         else:
                             logger.warning("Webhook failed with status %d for %s (attempt %d)" % (response.status, email, attempt + 1))
+            except WebhookBlocked as e:
+                logger.warning("Webhook for %s not sent: %s" % (email, str(e)))
+                return
             except Exception as e:
                 logger.error("Error sending webhook for %s (attempt %d): %s" % (email, attempt + 1, str(e)))
 
@@ -623,6 +702,8 @@ if __name__ == '__main__':
             WEBHOOK_URL = Config.get("WEBHOOK", "WEBHOOK_URL") or ""
         else:
             WEBHOOK_URL = ""
+        if "WEBHOOK" in Config.sections() and "webhook_allow_internal" in Config.options("WEBHOOK"):
+            WEBHOOK_ALLOW_INTERNAL = Config.get("WEBHOOK", "WEBHOOK_ALLOW_INTERNAL").strip().strip('"').lower() in ["true", "1", "yes", "on"]
 
     if SMTP_HOSTNAME == "":
         # Name used in the greeting and EHLO response. Without it aiosmtpd would use the machine's name

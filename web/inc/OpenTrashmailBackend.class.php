@@ -306,23 +306,12 @@ class OpenTrashmailBackend{
             return json_encode(['success' => false, 'message' => 'Invalid webhook URL']);
         }
         
-        // Prevent SSRF by blocking internal IPs and local domains
+        // Prevent SSRF: only http(s) and, unless WEBHOOK_ALLOW_INTERNAL is set, no internal destinations.
+        // The mail server checks again when it sends the webhook
         if($webhook_url) {
-            $parsed = parse_url($webhook_url);
-            $host = $parsed['host'] ?? '';
-            
-            // Block localhost and common internal hostnames
-            $blocked_hosts = ['localhost', '127.0.0.1', '0.0.0.0', '[::1]', 'host.docker.internal'];
-            if(in_array(strtolower($host), $blocked_hosts)) {
-                return json_encode(['success' => false, 'message' => 'Webhook URL cannot point to internal services']);
-            }
-            
-            // Block private IP ranges
-            if(filter_var($host, FILTER_VALIDATE_IP)) {
-                if(!filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE)) {
-                    return json_encode(['success' => false, 'message' => 'Webhook URL cannot point to private IP addresses']);
-                }
-            }
+            $error = webhookUrlError($webhook_url, !empty($this->settings['WEBHOOK_ALLOW_INTERNAL']));
+            if($error)
+                return json_encode(['success' => false, 'message' => $error]);
         }
         
         // Validate payload template is valid JSON

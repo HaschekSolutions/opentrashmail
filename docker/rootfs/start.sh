@@ -79,6 +79,7 @@ _buildConfig() {
     echo ""
     echo "[WEBHOOK]"
     echo "WEBHOOK_URL=${WEBHOOK_URL:-}"
+    echo "WEBHOOK_ALLOW_INTERNAL=${WEBHOOK_ALLOW_INTERNAL:-false}"
     echo ""
     echo "[ADMIN]"
     echo "ADMIN_ENABLED=${ADMIN_ENABLED:-}"
